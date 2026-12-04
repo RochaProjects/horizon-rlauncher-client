@@ -44,14 +44,14 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
       - name: Build native game and preparer
-        run: cargo build --release --locked --target '${{ matrix.target }}' -p horizon-client -p horizon-prepare
+        run: cargo build --release --locked --target '${{ matrix.target }}' -p horizon-official --bin horizon-official -p horizon-prepare --bin horizon-prepare
       - name: Assemble release archive
         run: |
           set -euo pipefail
           mkdir -p dist/horizon-rlauncher-${{ matrix.name }}
           suffix=''
           if [[ '${{ runner.os }}' == Windows ]]; then suffix='.exe'; fi
-          cp "target/${{ matrix.target }}/release/horizon-client${suffix}" "dist/horizon-rlauncher-${{ matrix.name }}/"
+          cp "target/${{ matrix.target }}/release/horizon-official${suffix}" "dist/horizon-rlauncher-${{ matrix.name }}/horizon-client${suffix}"
           cp "target/${{ matrix.target }}/release/horizon-prepare${suffix}" "dist/horizon-rlauncher-${{ matrix.name }}/"
           cp research-lock.json "dist/horizon-rlauncher-${{ matrix.name }}/"
           if [[ '${{ runner.os }}' == Windows ]]; then
@@ -61,27 +61,29 @@ jobs:
           fi
       - name: Verify launch APIs and version support
         run: |
-          game=target/${{ matrix.target }}/release/horizon-client${{ runner.os == 'Windows' && '.exe' || '' }}
+          game=target/${{ matrix.target }}/release/horizon-official${{ runner.os == 'Windows' && '.exe' || '' }}
           prep=target/${{ matrix.target }}/release/horizon-prepare${{ runner.os == 'Windows' && '.exe' || '' }}
           "$game" --launch-api
           "$prep" --launch-api --root "$GITHUB_WORKSPACE"
       - name: Checksums
         if: runner.os == 'Linux'
-        run: sha256sum 'dist/${{ matrix.asset }}' > dist/SHA256SUMS
+        run: sha256sum 'dist/${{ matrix.asset }}' > 'dist/SHA256SUMS-${{ matrix.name }}'
       - name: Checksums (Windows)
         if: runner.os == 'Windows'
-        run: python -c "import hashlib,pathlib; p=pathlib.Path('dist/${{ matrix.asset }}'); pathlib.Path('dist/SHA256SUMS').write_text(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name+'\n')"
+        run: python -c "import hashlib,pathlib; p=pathlib.Path('dist/${{ matrix.asset }}'); pathlib.Path('dist/SHA256SUMS-${{ matrix.name }}').write_text(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name+'\n')"
       - uses: actions/upload-artifact@v4
         with:
           name: horizon-rlauncher-${{ matrix.name }}
           path: dist/
           if-no-files-found: error
-      - name: Publish tagged release
-        if: startsWith(github.ref, 'refs/tags/rlauncher-v')
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ASSET: ${{ matrix.asset }}
-        run: gh release upload "$GITHUB_REF_NAME" "dist/$ASSET" dist/SHA256SUMS --clobber
+      - name: Publish build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.name }}
+          path: |
+            dist/${{ matrix.asset }}
+            dist/SHA256SUMS-${{ matrix.name }}
+          if-no-files-found: error
 
   release:
     if: startsWith(github.ref, 'refs/tags/rlauncher-v')
@@ -90,6 +92,37 @@ jobs:
     permissions:
       contents: write
     steps:
-      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes 'RLauncher Horizon Rust client builds.' --verify-tag || true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Sign the combined release manifest
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RLAUNCHER_HORIZON_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$RELEASE_SIGNING_KEY" || { echo 'RLAUNCHER_HORIZON_SIGNING_KEY secret is required'; exit 1; }
+          export LC_ALL=C
+          cat dist/SHA256SUMS-* > dist/SHA256SUMS
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          Path('dist/signing-key.pem').write_text(os.environ['RELEASE_SIGNING_KEY'])
+          Path('dist/signed-message.bin').write_bytes(
+              f"horizon release {os.environ['GITHUB_REF_NAME']}\n".encode()
+              + Path('dist/SHA256SUMS').read_bytes())
+          PY
+          openssl pkeyutl -sign -rawin -inkey dist/signing-key.pem -in dist/signed-message.bin -out dist/signature.bin
+          base64 -w0 dist/signature.bin > dist/SHA256SUMS.v2.sig
+          printf '\n' >> dist/SHA256SUMS.v2.sig
+          python - <<'PY'
+          from pathlib import Path
+          for name in ['signing-key.pem', 'signed-message.bin', 'signature.bin']:
+              Path('dist', name).unlink(missing_ok=True)
+          for path in Path('dist').glob('SHA256SUMS-*'):
+              path.unlink()
+          PY
+      - run: gh release create "$GITHUB_REF_NAME" dist/horizon-rlauncher-*.tar.gz dist/horizon-rlauncher-*.zip dist/SHA256SUMS dist/SHA256SUMS.v2.sig --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes 'RLauncher Horizon Rust client builds.' --verify-tag
         env:
           GH_TOKEN: ${{ github.token }}
