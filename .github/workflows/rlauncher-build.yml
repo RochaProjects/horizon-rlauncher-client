@@ -1,0 +1,95 @@
+name: RLauncher native builds
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'rlauncher-v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            asset: horizon-rlauncher-linux-x86_64.tar.gz
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: horizon-rlauncher-windows-x86_64.zip
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/setup-python@v5
+        if: runner.os == 'Windows'
+        with:
+          python-version: '3.12'
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
+      - name: Build native game and preparer
+        run: cargo build --release --locked --target '${{ matrix.target }}' -p horizon-client -p horizon-prepare
+      - name: Assemble release archive
+        run: |
+          set -euo pipefail
+          mkdir -p dist/horizon-rlauncher-${{ matrix.name }}
+          suffix=''
+          if [[ '${{ runner.os }}' == Windows ]]; then suffix='.exe'; fi
+          cp "target/${{ matrix.target }}/release/horizon-client${suffix}" "dist/horizon-rlauncher-${{ matrix.name }}/"
+          cp "target/${{ matrix.target }}/release/horizon-prepare${suffix}" "dist/horizon-rlauncher-${{ matrix.name }}/"
+          cp research-lock.json "dist/horizon-rlauncher-${{ matrix.name }}/"
+          if [[ '${{ runner.os }}' == Windows ]]; then
+            cd dist && 7z a '${{ matrix.asset }}' 'horizon-rlauncher-${{ matrix.name }}'
+          else
+            tar -C dist -czf 'dist/${{ matrix.asset }}' 'horizon-rlauncher-${{ matrix.name }}'
+          fi
+      - name: Verify launch APIs and version support
+        run: |
+          game=target/${{ matrix.target }}/release/horizon-client${{ runner.os == 'Windows' && '.exe' || '' }}
+          prep=target/${{ matrix.target }}/release/horizon-prepare${{ runner.os == 'Windows' && '.exe' || '' }}
+          "$game" --launch-api
+          "$prep" --launch-api --root "$GITHUB_WORKSPACE"
+      - name: Checksums
+        if: runner.os == 'Linux'
+        run: sha256sum 'dist/${{ matrix.asset }}' > dist/SHA256SUMS
+      - name: Checksums (Windows)
+        if: runner.os == 'Windows'
+        run: python -c "import hashlib,pathlib; p=pathlib.Path('dist/${{ matrix.asset }}'); pathlib.Path('dist/SHA256SUMS').write_text(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name+'\n')"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: horizon-rlauncher-${{ matrix.name }}
+          path: dist/
+          if-no-files-found: error
+      - name: Publish tagged release
+        if: startsWith(github.ref, 'refs/tags/rlauncher-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET: ${{ matrix.asset }}
+        run: gh release upload "$GITHUB_REF_NAME" "dist/$ASSET" dist/SHA256SUMS --clobber
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/rlauncher-v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes 'RLauncher Horizon Rust client builds.' --verify-tag || true
+        env:
+          GH_TOKEN: ${{ github.token }}
